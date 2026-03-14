@@ -119,7 +119,7 @@ On submit: `POST /api/restaurants/{id}/reservations` → redirect to confirmatio
 Toggle between views via Material button toggle group:
 
 **Calendar View (default):**
-- Day view: time slots on Y axis, reservations as colored blocks
+- Custom-built day view component (no third-party calendar library): time slots on Y axis as rows, reservations as colored blocks positioned by start/end time
 - Color-coded by reservation status (see status colors below)
 - Click a reservation block to open a detail dialog
 - Date picker in the toolbar to navigate between days
@@ -163,7 +163,7 @@ Toggle between views via Material button toggle group:
 - Material table: name, description columns
 - Add/edit via Material dialog form
 - Delete with confirmation dialog
-- `GET /api/staff/restaurants/{id}/sections`, `POST`, `PUT /api/staff/sections/{id}`, `DELETE /api/staff/sections/{id}`
+- `GET /api/staff/restaurants/{id}/sections`, `POST /api/staff/restaurants/{id}/sections`, `PUT /api/staff/sections/{id}`, `DELETE /api/staff/sections/{id}`
 
 ### Table Management (`/staff/tables`)
 
@@ -171,7 +171,7 @@ Toggle between views via Material button toggle group:
 - Filter by section dropdown
 - Add/edit via Material dialog (section dropdown, table number, capacity, active toggle)
 - Delete with confirmation dialog
-- `GET /api/staff/restaurants/{id}/tables`, `POST`, `PUT /api/staff/tables/{id}`, `DELETE /api/staff/tables/{id}`
+- `GET /api/staff/restaurants/{id}/tables`, `POST /api/staff/restaurants/{id}/tables`, `PUT /api/staff/tables/{id}`, `DELETE /api/staff/tables/{id}`
 
 ---
 
@@ -251,7 +251,10 @@ export const environment = {
 
 ## TypeScript Models
 
-Interfaces matching backend DTOs:
+Interfaces matching backend DTOs. Date/time format conventions from the backend:
+- Dates (`LocalDate`): ISO format `yyyy-MM-dd` (e.g., `"2026-03-14"`)
+- Times (`LocalTime`): ISO format `HH:mm` (e.g., `"18:30"`)
+- DateTimes (`LocalDateTime`): ISO format `yyyy-MM-ddTHH:mm:ss` (e.g., `"2026-03-14T18:30:00"`)
 
 ```typescript
 // auth.models.ts
@@ -282,3 +285,10 @@ interface AvailabilityResponse { restaurantId: number; date: string; partySize: 
 interface TimeSlot { startTime: string; endTime: string; }
 interface StatusChangeRequest { status: string; }
 ```
+
+---
+
+## Out of Scope
+
+- **Staff registration UI** — the backend has `POST /api/auth/register` (admin-only) but staff account management is not included in this frontend. Staff accounts are created via API/seed data.
+- **Multi-restaurant switching** — the frontend serves a single restaurant configured via `environment.restaurantId`.
