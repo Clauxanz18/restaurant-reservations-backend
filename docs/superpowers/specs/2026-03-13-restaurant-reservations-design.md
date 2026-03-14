@@ -69,16 +69,21 @@ com.reservations.api/
 | restaurant_id | BIGINT (FK) | References Restaurants |
 | name | VARCHAR | e.g. "Patio", "Main Hall", "VIP" |
 | description | VARCHAR | |
+| created_on | TIMESTAMP | |
+| updated_on | TIMESTAMP | |
 
 ### Tables
 
 | Column | Type | Notes |
 |--------|------|-------|
 | id | BIGINT (PK) | Auto-generated |
+| restaurant_id | BIGINT (FK) | References Restaurants (denormalized for simpler queries/constraints) |
 | section_id | BIGINT (FK) | References Sections |
-| table_number | VARCHAR | Unique per restaurant |
+| table_number | VARCHAR | Unique per restaurant (enforced via restaurant_id + table_number) |
 | capacity | INT | Max seats |
 | is_active | BOOLEAN | Can be taken out of service |
+| created_on | TIMESTAMP | |
+| updated_on | TIMESTAMP | |
 
 ### Reservations
 
@@ -87,9 +92,10 @@ com.reservations.api/
 | id | BIGINT (PK) | Auto-generated |
 | restaurant_id | BIGINT (FK) | References Restaurants |
 | table_id | BIGINT (FK) | Nullable, assigned by system |
+| confirmation_code | VARCHAR | Auto-generated unique code for guest lookup |
 | guest_name | VARCHAR | Required |
-| guest_phone | VARCHAR | Required (phone or email) |
-| guest_email | VARCHAR | Required (phone or email) |
+| guest_phone | VARCHAR | Nullable, at least one of phone/email required |
+| guest_email | VARCHAR | Nullable, at least one of phone/email required |
 | party_size | INT | Must be > 0 |
 | reservation_date | DATE | Must be in the future |
 | start_time | TIME | Within operating hours |
@@ -135,7 +141,9 @@ com.reservations.api/
 |--------|----------|-------------|
 | GET | `/api/restaurants` | List restaurants (name, address, hours) |
 | GET | `/api/restaurants/{id}/availability` | Check available slots for date + party size |
-| POST | `/api/restaurants/{id}/reservations` | Create reservation (guest) |
+| POST | `/api/restaurants/{id}/reservations` | Create reservation (guest), returns confirmation code |
+| GET | `/api/reservations/{confirmationCode}` | Look up reservation by confirmation code |
+| PATCH | `/api/reservations/{confirmationCode}/cancel` | Cancel reservation by confirmation code |
 
 ### Staff Endpoints (JWT required)
 
@@ -150,6 +158,7 @@ com.reservations.api/
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
+| POST | `/api/staff/reservations` | Create reservation on behalf of guest (phone-in) |
 | GET | `/api/staff/reservations` | List reservations (filter by date, status, restaurant) |
 | GET | `/api/staff/reservations/{id}` | Get reservation details |
 | PUT | `/api/staff/reservations/{id}` | Update reservation |
@@ -166,10 +175,14 @@ com.reservations.api/
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
+| GET | `/api/staff/restaurants/{id}/sections` | List sections |
 | POST | `/api/staff/restaurants/{id}/sections` | Create section |
+| PUT | `/api/staff/sections/{id}` | Update section |
+| DELETE | `/api/staff/sections/{id}` | Delete section (only if no tables) |
 | POST | `/api/staff/restaurants/{id}/tables` | Create table |
 | GET | `/api/staff/restaurants/{id}/tables` | List tables with current status |
 | PUT | `/api/staff/tables/{id}` | Update table |
+| DELETE | `/api/staff/tables/{id}` | Delete table (only if no future reservations) |
 
 ## Key Behaviors
 
@@ -195,6 +208,30 @@ Given restaurant_id, date, and party_size:
 2. For each table, find existing reservations on that date
 3. Return available time windows within operating hours
 
+### Status Transitions
+
+Valid reservation status transitions:
+- PENDING → CONFIRMED, CANCELLED
+- CONFIRMED → SEATED, CANCELLED, NO_SHOW
+- SEATED → COMPLETED
+- COMPLETED → (terminal)
+- CANCELLED → (terminal)
+- NO_SHOW → (terminal)
+
+When staff manually assigns a table to a PENDING reservation (via PUT), conflict detection runs again to prevent double-bookings.
+
+### Staff Authorization Scoping
+
+- ROLE_ADMIN: Access to all restaurants
+- ROLE_MANAGER: Access only to their assigned restaurant (filtered by user.restaurant_id)
+- ROLE_STAFF: Access only to their assigned restaurant
+
+All staff list/detail endpoints automatically filter by the user's restaurant_id unless the user is an ADMIN.
+
+### Pagination
+
+All list endpoints support pagination via query parameters: `page` (0-based, default 0) and `size` (default 20). Responses include `totalElements`, `totalPages`, and `currentPage`.
+
 ### Validation Rules
 
 - Party size must be > 0
@@ -202,6 +239,7 @@ Given restaurant_id, date, and party_size:
 - Start time must be within restaurant operating hours
 - Guest must provide at least phone or email
 - Table number must be unique per restaurant
+- Operating hours assume same-day only (no overnight support in v1)
 
 ## Dev Environment
 
