@@ -28,7 +28,8 @@ restaurant-reservations-backend/
 │   │   ├── JwtTokenProvider.java
 │   │   ├── JwtAuthenticationFilter.java
 │   │   ├── JwtAuthenticationEntryPoint.java
-│   │   └── CustomUserDetailsService.java
+│   │   ├── CustomUserDetailsService.java
+│   │   └── SecurityUtils.java
 │   ├── model/
 │   │   ├── Restaurant.java
 │   │   ├── Section.java
@@ -71,6 +72,7 @@ restaurant-reservations-backend/
 │   ├── controller/
 │   │   ├── AuthController.java
 │   │   ├── PublicRestaurantController.java
+│   │   ├── PublicReservationController.java
 │   │   ├── StaffRestaurantController.java
 │   │   ├── StaffSectionController.java
 │   │   ├── StaffTableController.java
@@ -86,16 +88,16 @@ restaurant-reservations-backend/
 │   ├── application-docker.properties
 │   └── data.sql
 └── src/test/java/com/reservations/api/
+    ├── model/
+    │   └── ReservationStatusTest.java
     ├── service/
+    │   ├── AuthServiceTest.java
     │   ├── ReservationServiceTest.java
-    │   ├── AvailabilityServiceTest.java
-    │   ├── RestaurantServiceTest.java
-    │   ├── TableServiceTest.java
-    │   └── AuthServiceTest.java
+    │   └── AvailabilityServiceTest.java
     └── controller/
+        ├── AuthControllerTest.java
         ├── PublicRestaurantControllerTest.java
-        ├── StaffReservationControllerTest.java
-        └── AuthControllerTest.java
+        └── StaffReservationControllerTest.java
 ```
 
 ---
@@ -1566,11 +1568,59 @@ public class CustomUserDetailsService implements UserDetailsService {
 }
 ```
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 5: Create `SecurityUtils`**
+
+```java
+package com.reservations.api.security;
+
+import com.reservations.api.model.RoleName;
+import com.reservations.api.model.User;
+import com.reservations.api.repository.UserRepository;
+import lombok.RequiredArgsConstructor;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.stereotype.Component;
+
+@Component
+@RequiredArgsConstructor
+public class SecurityUtils {
+
+    private final UserRepository userRepository;
+
+    public User getCurrentUser() {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        return userRepository.findByUsername(auth.getName())
+                .orElseThrow(() -> new RuntimeException("Current user not found"));
+    }
+
+    public boolean isAdmin() {
+        User user = getCurrentUser();
+        return user.getRoles().stream()
+                .anyMatch(r -> r.getName() == RoleName.ROLE_ADMIN);
+    }
+
+    /**
+     * Returns the restaurant ID the current user is scoped to.
+     * Returns null for ADMIN users (access to all restaurants).
+     */
+    public Long getRestaurantScope() {
+        User user = getCurrentUser();
+        if (user.getRoles().stream().anyMatch(r -> r.getName() == RoleName.ROLE_ADMIN)) {
+            return null;
+        }
+        if (user.getRestaurant() == null) {
+            throw new RuntimeException("Non-admin user must be assigned to a restaurant");
+        }
+        return user.getRestaurant().getId();
+    }
+}
+```
+
+- [ ] **Step 6: Commit**
 
 ```bash
 git add src/
-git commit -m "feat: add JWT security infrastructure"
+git commit -m "feat: add JWT security infrastructure with SecurityUtils"
 ```
 
 ### Task 10: Create SecurityConfig
@@ -2728,11 +2778,12 @@ public class ReservationService {
                     .plusMinutes(restaurant.getDefaultReservationDuration()));
         }
 
-        // Re-run auto-assignment if date/time/party changed
+        // Re-run auto-assignment if date/time/party changed, excluding self from conflicts
         if (request.getReservationDate() != null || request.getStartTime() != null || request.getPartySize() != null) {
             RestaurantTable newTable = findAvailableTable(
                     restaurant.getId(), reservation.getPartySize(),
-                    reservation.getReservationDate(), reservation.getStartTime(), reservation.getEndTime());
+                    reservation.getReservationDate(), reservation.getStartTime(), reservation.getEndTime(),
+                    reservation.getId());
             reservation.setTable(newTable);
             reservation.setStatus(newTable != null ? ReservationStatus.CONFIRMED : ReservationStatus.PENDING);
         }
@@ -2753,6 +2804,12 @@ public class ReservationService {
 
     private RestaurantTable findAvailableTable(Long restaurantId, int partySize,
                                                 LocalDate date, LocalTime startTime, LocalTime endTime) {
+        return findAvailableTable(restaurantId, partySize, date, startTime, endTime, null);
+    }
+
+    private RestaurantTable findAvailableTable(Long restaurantId, int partySize,
+                                                LocalDate date, LocalTime startTime, LocalTime endTime,
+                                                Long excludeReservationId) {
         List<RestaurantTable> candidates = tableRepository.findByRestaurantIdAndIsActiveTrue(restaurantId)
                 .stream()
                 .filter(t -> t.getCapacity() >= partySize)
@@ -2762,6 +2819,12 @@ public class ReservationService {
         for (RestaurantTable table : candidates) {
             List<Reservation> conflicts = reservationRepository.findConflictingReservations(
                     table.getId(), date, startTime, endTime, BLOCKING_STATUSES);
+            // Exclude the current reservation from conflicts (for updates)
+            if (excludeReservationId != null) {
+                conflicts = conflicts.stream()
+                        .filter(r -> !r.getId().equals(excludeReservationId))
+                        .toList();
+            }
             if (conflicts.isEmpty()) {
                 return table;
             }
@@ -2773,12 +2836,13 @@ public class ReservationService {
         if (request.getGuestPhone() == null && request.getGuestEmail() == null) {
             throw new BadRequestException("Guest must provide at least phone or email");
         }
-        if (request.getReservationDate() != null && request.getReservationDate().isBefore(LocalDate.now())) {
+        if (request.getReservationDate() != null && !request.getReservationDate().isAfter(LocalDate.now())) {
             throw new BadRequestException("Reservation date must be in the future");
         }
         LocalTime start = request.getStartTime();
-        if (start.isBefore(restaurant.getOpeningTime()) || start.isAfter(restaurant.getClosingTime())) {
-            throw new BadRequestException("Start time must be within restaurant operating hours ("
+        LocalTime endTime = start.plusMinutes(restaurant.getDefaultReservationDuration());
+        if (start.isBefore(restaurant.getOpeningTime()) || endTime.isAfter(restaurant.getClosingTime())) {
+            throw new BadRequestException("Reservation time must be within restaurant operating hours ("
                     + restaurant.getOpeningTime() + " - " + restaurant.getClosingTime() + ")");
         }
     }
@@ -3099,7 +3163,9 @@ git commit -m "feat: add public reservation and availability endpoints"
 package com.reservations.api.controller;
 
 import com.reservations.api.dto.*;
+import com.reservations.api.exception.UnauthorizedException;
 import com.reservations.api.model.ReservationStatus;
+import com.reservations.api.security.SecurityUtils;
 import com.reservations.api.service.ReservationService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -3118,22 +3184,25 @@ import java.time.LocalDate;
 public class StaffReservationController {
 
     private final ReservationService reservationService;
+    private final SecurityUtils securityUtils;
 
     @PostMapping
     public ResponseEntity<ReservationResponse> createReservation(
             @Valid @RequestBody ReservationRequest request) {
+        Long restaurantId = resolveRestaurantId(request.getRestaurantId());
         return ResponseEntity.status(HttpStatus.CREATED)
-                .body(reservationService.createReservation(request.getRestaurantId(), request));
+                .body(reservationService.createReservation(restaurantId, request));
     }
 
     @GetMapping
     public ResponseEntity<PagedResponse<ReservationResponse>> listReservations(
-            @RequestParam Long restaurantId,
+            @RequestParam(required = false) Long restaurantId,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date,
             @RequestParam(required = false) ReservationStatus status,
             @RequestParam(defaultValue = "0") int page,
             @RequestParam(defaultValue = "20") int size) {
-        return ResponseEntity.ok(reservationService.listReservations(restaurantId, date, status, page, size));
+        Long scopedRestaurantId = resolveRestaurantId(restaurantId);
+        return ResponseEntity.ok(reservationService.listReservations(scopedRestaurantId, date, status, page, size));
     }
 
     @GetMapping("/{id}")
@@ -3153,6 +3222,26 @@ public class StaffReservationController {
         ReservationStatus newStatus = ReservationStatus.valueOf(request.getStatus());
         return ResponseEntity.ok(reservationService.changeStatus(id, newStatus));
     }
+
+    /**
+     * Resolves the restaurant ID based on the user's scope.
+     * ADMINs can specify any restaurant. MANAGER/STAFF use their assigned restaurant.
+     */
+    private Long resolveRestaurantId(Long requestedId) {
+        Long scope = securityUtils.getRestaurantScope();
+        if (scope == null) {
+            // ADMIN — use requested ID, or throw if none provided
+            if (requestedId == null) {
+                throw new UnauthorizedException("Admin must specify restaurantId");
+            }
+            return requestedId;
+        }
+        // Non-admin — ignore requested ID, always use their restaurant
+        if (requestedId != null && !requestedId.equals(scope)) {
+            throw new UnauthorizedException("Access denied to restaurant: " + requestedId);
+        }
+        return scope;
+    }
 }
 ```
 
@@ -3165,9 +3254,209 @@ git commit -m "feat: add StaffReservationController with CRUD and status managem
 
 ---
 
+### Task 19: Controller tests
+
+**Files:**
+- Create: `src/test/java/com/reservations/api/controller/AuthControllerTest.java`
+- Create: `src/test/java/com/reservations/api/controller/PublicRestaurantControllerTest.java`
+- Create: `src/test/java/com/reservations/api/controller/StaffReservationControllerTest.java`
+
+- [ ] **Step 1: Create `AuthControllerTest`**
+
+```java
+package com.reservations.api.controller;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.reservations.api.dto.LoginRequest;
+import com.reservations.api.dto.LoginResponse;
+import com.reservations.api.security.JwtAuthenticationEntryPoint;
+import com.reservations.api.security.JwtTokenProvider;
+import com.reservations.api.security.CustomUserDetailsService;
+import com.reservations.api.service.AuthService;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
+import org.springframework.boot.test.mock.bean.MockBean;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.MockMvc;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+@WebMvcTest(AuthController.class)
+class AuthControllerTest {
+
+    @Autowired private MockMvc mockMvc;
+    @Autowired private ObjectMapper objectMapper;
+    @MockBean private AuthService authService;
+    @MockBean private JwtTokenProvider jwtTokenProvider;
+    @MockBean private CustomUserDetailsService userDetailsService;
+    @MockBean private JwtAuthenticationEntryPoint entryPoint;
+
+    @Test
+    void login_returnsToken() throws Exception {
+        LoginRequest request = new LoginRequest();
+        request.setUsername("admin");
+        request.setPassword("pass");
+
+        when(authService.login(any())).thenReturn(new LoginResponse("token", "admin", "Admin"));
+
+        mockMvc.perform(post("/api/auth/login")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(request)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.token").value("token"));
+    }
+
+    @Test
+    void login_rejectsBlankUsername() throws Exception {
+        LoginRequest request = new LoginRequest();
+        request.setUsername("");
+        request.setPassword("pass");
+
+        mockMvc.perform(post("/api/auth/login")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(request)))
+                .andExpect(status().isBadRequest());
+    }
+}
+```
+
+- [ ] **Step 2: Create `PublicRestaurantControllerTest`**
+
+```java
+package com.reservations.api.controller;
+
+import com.reservations.api.dto.PagedResponse;
+import com.reservations.api.dto.RestaurantResponse;
+import com.reservations.api.security.JwtAuthenticationEntryPoint;
+import com.reservations.api.security.JwtTokenProvider;
+import com.reservations.api.security.CustomUserDetailsService;
+import com.reservations.api.service.AvailabilityService;
+import com.reservations.api.service.ReservationService;
+import com.reservations.api.service.RestaurantService;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
+import org.springframework.boot.test.mock.bean.MockBean;
+import org.springframework.test.web.servlet.MockMvc;
+
+import java.time.LocalTime;
+import java.util.List;
+
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+@WebMvcTest(PublicRestaurantController.class)
+class PublicRestaurantControllerTest {
+
+    @Autowired private MockMvc mockMvc;
+    @MockBean private RestaurantService restaurantService;
+    @MockBean private ReservationService reservationService;
+    @MockBean private AvailabilityService availabilityService;
+    @MockBean private JwtTokenProvider jwtTokenProvider;
+    @MockBean private CustomUserDetailsService userDetailsService;
+    @MockBean private JwtAuthenticationEntryPoint entryPoint;
+
+    @Test
+    void listRestaurants_returnsPagedResponse() throws Exception {
+        RestaurantResponse restaurant = RestaurantResponse.builder()
+                .id(1L).name("La Cocina").address("123 Main").build();
+        PagedResponse<RestaurantResponse> response = PagedResponse.<RestaurantResponse>builder()
+                .content(List.of(restaurant)).currentPage(0).totalPages(1).totalElements(1).build();
+
+        when(restaurantService.listRestaurants(0, 20)).thenReturn(response);
+
+        mockMvc.perform(get("/api/restaurants"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content[0].name").value("La Cocina"));
+    }
+}
+```
+
+- [ ] **Step 3: Create `StaffReservationControllerTest`**
+
+```java
+package com.reservations.api.controller;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.reservations.api.dto.StatusChangeRequest;
+import com.reservations.api.dto.ReservationResponse;
+import com.reservations.api.security.JwtAuthenticationEntryPoint;
+import com.reservations.api.security.JwtTokenProvider;
+import com.reservations.api.security.CustomUserDetailsService;
+import com.reservations.api.security.SecurityUtils;
+import com.reservations.api.service.ReservationService;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
+import org.springframework.boot.test.mock.bean.MockBean;
+import org.springframework.http.MediaType;
+import org.springframework.security.test.context.support.WithMockUser;
+import org.springframework.test.web.servlet.MockMvc;
+
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+@WebMvcTest(StaffReservationController.class)
+class StaffReservationControllerTest {
+
+    @Autowired private MockMvc mockMvc;
+    @Autowired private ObjectMapper objectMapper;
+    @MockBean private ReservationService reservationService;
+    @MockBean private SecurityUtils securityUtils;
+    @MockBean private JwtTokenProvider jwtTokenProvider;
+    @MockBean private CustomUserDetailsService userDetailsService;
+    @MockBean private JwtAuthenticationEntryPoint entryPoint;
+
+    @Test
+    void listReservations_requiresAuthentication() throws Exception {
+        mockMvc.perform(get("/api/staff/reservations").param("restaurantId", "1"))
+                .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    @WithMockUser(roles = "STAFF")
+    void changeStatus_returnsUpdatedReservation() throws Exception {
+        ReservationResponse response = ReservationResponse.builder()
+                .id(1L).status("CONFIRMED").build();
+        when(reservationService.changeStatus(eq(1L), any())).thenReturn(response);
+
+        StatusChangeRequest request = new StatusChangeRequest();
+        request.setStatus("CONFIRMED");
+
+        mockMvc.perform(patch("/api/staff/reservations/1/status")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(request)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("CONFIRMED"));
+    }
+}
+```
+
+- [ ] **Step 4: Run all controller tests**
+
+Run: `mvn test -Dtest="*ControllerTest" -f pom.xml`
+Expected: All tests PASS
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/test/
+git commit -m "test: add @WebMvcTest controller tests for auth, public, and staff endpoints"
+```
+
+---
+
 ## Chunk 8: Seed Data, Final Integration & Verification
 
-### Task 19: Create seed data
+### Task 20: Create seed data
 
 **Files:**
 - Create: `src/main/resources/data.sql`
@@ -3183,7 +3472,7 @@ INSERT INTO roles (name) VALUES ('ROLE_STAFF') ON CONFLICT (name) DO NOTHING;
 -- Seed admin user (password: admin123)
 INSERT INTO users (username, email, password, full_name, enabled, created_on)
 SELECT 'admin', 'admin@reservations.com',
-       '$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy',
+       '$2a$10$jAYCm2gm4Uwb9r09WqG3eOHs/6GX5KIcsBR6GCaewGuSkqwum3CAW',
        'System Admin', true, NOW()
 WHERE NOT EXISTS (SELECT 1 FROM users WHERE username = 'admin');
 
@@ -3208,7 +3497,7 @@ git add src/main/resources/
 git commit -m "feat: add seed data with roles and admin user"
 ```
 
-### Task 20: Full integration test
+### Task 21: Full integration test
 
 - [ ] **Step 1: Start Docker Compose and verify**
 
@@ -3270,3 +3559,11 @@ git commit -m "chore: verify full integration — all endpoints working"
 - [ ] **Step 5: Clean up**
 
 Run: `docker compose down`
+
+---
+
+## Known Limitations (v1)
+
+- **Concurrency**: Table auto-assignment has no pessimistic locking. Under high concurrent load, two requests could be assigned the same table. For v1 this is acceptable — a database unique constraint on (table_id, reservation_date, start_time) with status filter could be added in v2.
+- **Overnight hours**: Restaurants with operating hours crossing midnight (e.g. 18:00-02:00) are not supported.
+- **Notifications**: No email/SMS confirmation sent to guests.
